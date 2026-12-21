@@ -1,0 +1,33 @@
+# Checks every change: go vet + the tests. Builds no image (that is image.yml's job).
+name: CI
+
+on:
+  push:
+    branches: [dev, main]
+  pull_request:
+    branches: [dev, main]
+
+permissions:
+  contents: read
+
+# A new push to the same branch or pull request cancels the run it makes outdated.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5     # caches Go modules itself (keyed on go.sum)
+        with:
+          go-version: "1.21"          # the same Go as the Dockerfile's build stage (golang:1.21-alpine): bump both together
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test
+        run: go test ./...
