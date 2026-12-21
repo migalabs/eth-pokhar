@@ -1,0 +1,147 @@
+# Builds eth-pokhar's Docker image and publishes it to ghcr.io/migalabs/eth-pokhar. Deploying is Komodo's job (infra repo, stack eth-pokhar), not this workflow's.
+#
+#   push to dev           → :<commit> + :dev      (try a change before releasing it)
+#   manual run on a branch (Actions → Image → Run workflow) → :<commit>   (e.g. try a main commit before tagging it)
+#   push of tag vX.Y.Z    → :vX.Y.Z               (the stack is pinned to a version; the tag's commit must be on main)
+#
+# Plain pushes to main build nothing: the running jobs change only through a version tag.
+# Each commit is built once. If :<commit> is already published (the commit was tried before being tagged, or a run is
+# re-run), that image is reused and only :dev / :vX.Y.Z is pointed at it: a release is the exact image that was tried.
+# A published version is never replaced: if its Git tag is moved to another commit, the run fails. Cut a new version.
+name: Image
+
+on:
+  push:
+    branches: [dev]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write        # publish to ghcr.io with the workflow's own token, no personal token needed
+
+concurrency:
+  # Two quick pushes to dev: only the newest gets built. The event is part of the group, so a manual run never cancels
+  # the push run that moves :dev. A re-run waits for the running build instead of cancelling it.
+  group: image-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.run_attempt == 1 }}
+
+env:
+  IMAGE: ghcr.io/migalabs/eth-pokhar
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    # All runs for a commit share the registry check and publish lock.
+    concurrency:
+      group: image-publish-${{ github.sha }}
+      queue: max
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0     # full history: needed to check that a version tag is on main
+
+      - uses: docker/setup-buildx-action@v3
+
+      # Before deciding what to publish: the plan asks the registry whether this commit's image already exists.
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Decide what to publish
+        id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+
+          # A fingerprint of the image REF points to: two tags of the same image give the same hash.
+          manifest_hash() {
+            local raw
+            raw=$(docker buildx imagetools inspect --raw "$1") || return 1
+            sha256sum <<<"$raw" | cut -d' ' -f1
+          }
+
+          commit="$IMAGE:$GITHUB_SHA"
+          extra=""     # the tag this run moves besides :<commit> (:vX.Y.Z or :dev), if any
+
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            # A version tag: only vX.Y.Z, and only on main.
+            if [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::Tag '$GITHUB_REF_NAME' is not of the form vX.Y.Z (e.g. v1.4.0). Nothing built."; exit 1
+            fi
+            if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+              echo "::error::Tag '$GITHUB_REF_NAME' is not on main. Release tags must be cut on main. If the tag was pushed before main, push main and re-run this job. Nothing built."; exit 1
+            fi
+            # A published version is never replaced (prod is pinned to it). Already published as this commit's image:
+            # a re-run, nothing to do. Published as anything else: the Git tag was moved, so stop; cut a new version.
+            release="$IMAGE:$GITHUB_REF_NAME"
+            if err=$(docker manifest inspect "$release" 2>&1 >/dev/null); then
+              release_hash=$(manifest_hash "$release")
+              commit_hash=$(manifest_hash "$commit" 2>/dev/null || true)   # empty if this commit was never built
+              if [[ "$release_hash" == "$commit_hash" ]]; then
+                echo "::notice::$release is already this commit's image. Nothing to do."
+                echo "action=none" >> "$GITHUB_OUTPUT"; exit 0
+              fi
+              echo "::error::$release is already published with a different image (was the Git tag moved?). A published version is never replaced: cut a new version instead. Nothing published."; exit 1
+            elif ! grep -qiE 'manifest unknown|not found|name unknown' <<<"$err"; then
+              # Unlike the commit check below, "denied" is not read as "not published": by the time a version is
+              # tagged, dev pushes have created the package, so it means an access problem.
+              echo "::error::Could not check whether $release is published: $err. Nothing published; re-run later."; exit 1
+            fi
+            extra="$release"
+          elif [[ "$EVENT" == push && "$GITHUB_REF_NAME" == dev ]]; then
+            # Move :dev only if this commit is still the tip of dev: a re-run of an older commit must not move it back.
+            tip=$(git ls-remote origin refs/heads/dev | cut -f1)
+            if [[ "$tip" == "$GITHUB_SHA" ]]; then
+              extra="$IMAGE:dev"
+            else
+              echo "::notice::$GITHUB_SHA is no longer the tip of dev ($tip): :dev not moved."
+            fi
+          fi
+
+          # Build each commit once. "manifest unknown" / "not found" / "denied" all mean not published yet (GHCR may
+          # answer "denied" before the package exists). Any other error (registry unreachable…) stops the run.
+          if err=$(docker manifest inspect "$commit" 2>&1 >/dev/null); then
+            if [[ -n "$extra" ]]; then
+              echo "::notice::$commit is already published: pointing $extra at it, no rebuild."
+              action=retag
+            else
+              echo "::notice::$commit is already published. Nothing to do."
+              action=none
+            fi
+          elif grep -qiE 'manifest unknown|not found|name unknown|denied' <<<"$err"; then
+            action=build
+          else
+            echo "::error::Could not check whether $commit is published: $err. Nothing published; re-run later."; exit 1
+          fi
+
+          echo "Action: $action. Tags: $commit${extra:+,$extra}"
+          {
+            echo "action=$action"
+            echo "commit=$commit"
+            echo "extra=$extra"
+            echo "tags=$commit${extra:+,$extra}"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: docker/build-push-action@v6
+        if: steps.plan.outputs.action == 'build'
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.plan.outputs.tags }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # Same digest under another tag: copies the existing manifest, builds nothing.
+      - name: Point the tag at the published commit image
+        if: steps.plan.outputs.action == 'retag'
+        env:
+          COMMIT: ${{ steps.plan.outputs.commit }}
+          EXTRA: ${{ steps.plan.outputs.extra }}
+        run: docker buildx imagetools create --tag "$EXTRA" "$COMMIT"
